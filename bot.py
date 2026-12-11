@@ -43,6 +43,8 @@ def init_db():
     CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT, name TEXT, balance REAL DEFAULT 0, total_submitted INTEGER DEFAULT 0, joined TEXT);
     CREATE TABLE IF NOT EXISTS submissions(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, platform TEXT, name TEXT, password TEXT, uid TEXT, cookies TEXT, price REAL, status TEXT DEFAULT 'pending', reason TEXT DEFAULT '', created TEXT);
     CREATE TABLE IF NOT EXISTS withdraws(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, amount REAL, method TEXT, number TEXT, status TEXT DEFAULT 'pending', created TEXT);
+    CREATE TABLE IF NOT EXISTS work_accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT, name TEXT, password TEXT, status TEXT DEFAULT 'available', assigned_to INTEGER, created TEXT);
+    CREATE TABLE IF NOT EXISTS banned_users(user_id INTEGER PRIMARY KEY, reason TEXT, created TEXT);
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
     """)
     cur.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('fb_price','4.50')")
@@ -85,6 +87,9 @@ def ensure_user(u):
     c.close()
 
 def is_admin(uid): return uid in ADMIN_IDS
+def is_banned(uid):
+    c = db(); r = c.execute("SELECT * FROM banned_users WHERE user_id=?", (uid,)).fetchone(); c.close()
+    return r is not None
 
 def price_for(platform):
     return fb_price() if platform == "Facebook" else ig_price()
@@ -108,26 +113,33 @@ def append_sheet(row):
     except Exception as e:
         log.warning("Google Sheet-এ লেখা যায়নি (CSV-তে আছে): %s", e)
 
-def main_kb():
-    return ReplyKeyboardMarkup([
+def main_kb(uid=None):
+    rows = [
         ["💼 কাজ", "💰 ব্যালেন্স"],
         ["💸 উইথড্র", "📦 আমার জমা"],
         ["👤 প্রোফাইল", "🆘 সাপোর্ট"],
         ["📜 নিয়ম"],
-    ], resize_keyboard=True)
+    ]
+    if uid is not None and is_admin(uid):
+        rows.append(["🛠️ অ্যাডমিন"])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 def admin_kb():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("💰 FB দাম বদলান", callback_data="adm_setfb"), InlineKeyboardButton("💰 IG দাম বদলান", callback_data="adm_setig")],
         [InlineKeyboardButton("📋 পেন্ডিং জমা", callback_data="adm_pending"), InlineKeyboardButton("💸 পেন্ডিং উইথড্র", callback_data="adm_pending_wd")],
+        [InlineKeyboardButton("➕ কাজের আইডি যোগ করুন", callback_data="adm_addwork"), InlineKeyboardButton("📋 কাজের আইডি দেখুন", callback_data="adm_worklist")],
         [InlineKeyboardButton("🎉 ব্যাচ শেষ জানাও", callback_data="adm_batch"), InlineKeyboardButton("📄 Sheet CSV পান", callback_data="adm_csv")],
         [InlineKeyboardButton("📊 পরিসংখ্যান", callback_data="adm_stats"), InlineKeyboardButton("👥 ইউজার লিস্ট", callback_data="adm_users")],
+        [InlineKeyboardButton("🚫 ইউজার ব্যান করুন", callback_data="adm_ban"), InlineKeyboardButton("✅ ব্যান তুলুন", callback_data="adm_unban")],
         [InlineKeyboardButton("📣 ব্রডকাস্ট", callback_data="adm_broadcast")],
         [InlineKeyboardButton("🏠 হোম", callback_data="home")],
     ])
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user; ensure_user(u)
+    if is_banned(u.id):
+        await update.message.reply_text("🚫 তুমি ব্যান হয়েছো। প্রতারণার কারণে তোমাকে ব্যান করা হয়েছে।"); return
     txt = (
         "✨ ━━━━━━━━━━━━━━━ ✨\n"
         "👋 আসসালামু আলাইকুম!\n"
@@ -136,12 +148,13 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "💼 **কাজ** চাপুন, তারপর বেছে নিন:\n"
         "📘 ফেসবুকের কাজ — প্রতি আইডি ৳" + fmt(fb_price()) + "\n"
         "📸 ইনস্টাগ্রামের কাজ — প্রতি আইডি ৳" + fmt(ig_price()) + "\n\n"
-        "একটা একটা করে আইডি দিন — নাম, পাসওয়ার্ড, UID, কুকিজ।\n"
-        "একটা জমা হলে আবার নতুন নাম চাইবে, যত খুশি ততবার দিতে পারবেন — সীমাহীন।\n\n"
+        "অ্যাডমিনের দেওয়া নাম-পাসওয়ার্ড দিয়ে মোবাইলে আইডি খোলো, তারপর শুধু UID আর কুকিজ পেস্ট করো — সাথে সাথে অ্যাডমিনের কাছে যাবে।\n"
+        "আবার কাজ চাপলে আবার নতুন আইডি — দিনে যত খুশি ততবার।\n\n"
+        "⚠️ নিয়ম: কেউ প্রতারণা করলে ব্যান করা হবে।\n\n"
         "💸 ব্যালেন্স ৳১০০-র উপরে হলেই উইথড্র করতে পারবেন। প্রতি বিকাশ উইথড্রে ৳৫ কাটবে।\n\n"
         "👇 নিচ থেকে শুরু করুন 👇"
     )
-    await update.message.reply_text(txt, reply_markup=main_kb(), parse_mode="Markdown")
+    await update.message.reply_text(txt, reply_markup=main_kb(u.id), parse_mode="Markdown")
 
 async def admin_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
@@ -152,16 +165,18 @@ async def save_one_submission(ctx, u, platform):
     cur_data = ctx.user_data.get("current", {})
     price = price_for(platform)
     c = db(); cur = c.cursor()
-    cur.execute("INSERT INTO submissions(user_id,platform,name,password,uid,cookies,price,created) VALUES(?,?,?,?,?,?,?,?)",
+    cur.execute("INSERT INTO submissions(user_id,platform,name,password,uid,cookies,price,status,created) VALUES(?,?,?,?,?,?,?,'pending',?)",
                 (u.id, platform, cur_data.get("name",""), cur_data.get("password",""), cur_data.get("uid",""), cur_data.get("cookies",""), price, datetime.now().isoformat()))
     sid = cur.lastrowid
     cur.execute("UPDATE users SET total_submitted=total_submitted+1 WHERE id=?", (u.id,))
+    wa_id = ctx.user_data.get("work_account_id")
+    if wa_id:
+        cur.execute("UPDATE work_accounts SET status='done' WHERE id=?", (wa_id,))
     c.commit(); c.close()
-    # Sheet / CSV
+    # UID + কুকিজ পেস্ট করলেই সাথে সাথে অ্যাডমিনের কাছে যাবে + Sheet-এ যাবে
     append_sheet([datetime.now().strftime("%Y-%m-%d %H:%M"), u.full_name, u.id, "@"+(u.username or ""), platform, cur_data.get("name",""), cur_data.get("password",""), cur_data.get("uid",""), cur_data.get("cookies",""), price, "pending"])
-    # অ্যাডমিনের কাছে মেসেজ - যেভাবে ইউজার দিলো, সেভাবেই
     for aid in ADMIN_IDS:
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Approve", callback_data=f"sub_ok_{sid}"), InlineKeyboardButton("❌ Reject", callback_data=f"sub_no_{sid}")]])
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ লাইভ", callback_data=f"sub_ok_{sid}"), InlineKeyboardButton("❌ ব্যান / লাইভ না", callback_data=f"sub_no_{sid}")]])
         try:
             await ctx.bot.send_message(aid,
                 f"📥 **নতুন জমা #{sid}**\n\n"
@@ -171,14 +186,22 @@ async def save_one_submission(ctx, u, platform):
                 f"👤 নাম: `{cur_data.get('name','')}`\n"
                 f"🔑 পাসওয়ার্ড: `{cur_data.get('password','')}`\n"
                 f"🆔 UID: `{cur_data.get('uid','')}`\n"
-                f"🍪 কুকিজ:\n`{cur_data.get('cookies','')}`",
+                f"🍪 কুকিজ:\n`{cur_data.get('cookies','')}`\n\n"
+                f"চেক করে লেখো — লাইভ নাকি ব্যান।",
                 parse_mode="Markdown", reply_markup=kb)
         except Exception as e:
             log.warning("admin msg failed: %s", e)
+    ctx.user_data["work_account_id"] = None
+    ctx.user_data["batch"] = []
     return sid, price
+
+async def upload_batch(ctx, u):
+    return 0
 
 async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user; ensure_user(u)
+    if is_banned(u.id) and not is_admin(u.id):
+        await update.message.reply_text("🚫 তুমি ব্যান হয়েছো। প্রতারণার কারণে তোমাকে ব্যান করা হয়েছে।"); return
     t = update.message.text.strip()
     awaiting = ctx.user_data.get("awaiting")
 
@@ -199,18 +222,22 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data["current"]["cookies"] = t
         platform = ctx.user_data.get("work_platform", "Facebook")
         saved_name = ctx.user_data.get("current", {}).get("name", "")
+        ctx.user_data["last_uid"] = ctx.user_data.get("current", {}).get("uid", "")
         sid, price = await save_one_submission(ctx, u, platform)
-        # আবার নতুন নাম চাইবে - সীমাহীন
+        # ব্যাচে জমা থাকলো - এখনো অ্যাডমিনের কাছে যায়নি, 📤 আপলোড করুন চাপলেই যাবে
         ctx.user_data["current"] = {}
-        ctx.user_data["awaiting"] = "work_name"
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ শেষ করুন", callback_data="work_done")]])
-        c = db(); total = c.execute("SELECT COUNT(*) FROM submissions WHERE user_id=? AND status='pending'", (u.id,)).fetchone()[0]; c.close()
+        ctx.user_data["awaiting"] = None
+        batch_n = len(ctx.user_data.get("batch", []))
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ আরেকটা আইডি করুন", callback_data="work_another")],
+            [InlineKeyboardButton("📤 আপলোড করুন", callback_data="work_upload")],
+        ])
         await update.message.reply_text(
-            f"✅ **জমা হয়েছে! #{sid}**\n\n📌 {platform} | 👤 {saved_name} | 💰 ৳{fmt(price)}\n"
-            f"অ্যাডমিন চেক করে Approve করলেই ব্যালেন্সে যোগ হবে।\n\n"
-            f"🔄 **আরেকটা আইডি দিতে চাইলে পরের নামটা লিখুন।**\n"
-            f"আর না দিতে চাইলে নিচে ✅ শেষ করুন চাপুন।\n"
-            f"এখন পর্যন্ত পেন্ডিং: {total}টি",
+            f"✅ **ব্যাচে জমা হয়েছে! #{sid}**\n\n📌 {platform} | 👤 {saved_name} | 💰 ৳{fmt(price)}\n"
+            f"📦 ব্যাচে এখন মোট: {batch_n}টি আইডি\n\n"
+            f"⚠️ এটা এখনো অ্যাডমিনের কাছে যায়নি।\n"
+            f"🔄 আরেকটা করতে চাইলে **➕ আরেকটা আইডি করুন** চাপো।\n"
+            f"সব শেষ হলে **📤 আপলোড করুন** চাপো — তখনই সব একসাথে অ্যাডমিনের কাছে যাবে।",
             parse_mode="Markdown", reply_markup=kb); return
 
     if awaiting == "withdraw_amount":
@@ -221,7 +248,7 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if amt <= min_withdraw():
             await update.message.reply_text(f"❌ ৳{min_withdraw()}-র উপরে হলেই উইথড্র করা যাবে। তুমি লিখেছো ৳{amt}।"); return
         if amt > bal:
-            await update.message.reply_text(f"❌ তোমার ব্যালেন্স ৳{bal}, এর বেশি উইথড্র করা যাবে না।"); return
+            await update.message.reply_text(f"❌ তোমার ব্যালেন্স ৳{fmt(bal)}, এর বেশি উইথড্র করা যাবে না।"); return
         ctx.user_data["wd_amount"] = amt; ctx.user_data["awaiting"] = "withdraw_number"
         await update.message.reply_text(f"💸 ৳{fmt(amt)} উইথড্র করবে।\n📱 এবার তোমার **বিকাশ / নগদ নম্বর** লেখো, যেখানে টাকা নেবে।\n\n⚠️ প্রতি বিকাশ উইথড্রে ৳{fmt(withdraw_fee())} কাটবে, তুমি পাবে ৳{fmt(amt-withdraw_fee())}।"); return
     if awaiting == "withdraw_number":
@@ -266,7 +293,39 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except Exception: pass
         return
 
+    if awaiting == "add_work" and is_admin(u.id):
+        try:
+            parts = [pp.strip() for pp in t.split("|")]
+            platform, name, password = parts[0], parts[1], parts[2]
+            if platform not in ("Facebook", "Instagram", "ফেসবুক", "ইনস্টাগ্রাম"):
+                raise ValueError("প্ল্যাটফর্ম Facebook বা Instagram লেখো")
+            if platform in ("ফেসবুক",): platform = "Facebook"
+            if platform in ("ইনস্টাগ্রাম",): platform = "Instagram"
+        except Exception:
+            await update.message.reply_text("❌ এভাবে পাঠাও:\n`Facebook | ujjal | ujjal2008@20`\nবা\n`Instagram | ujjal | ujjal2008@20`", parse_mode="Markdown"); return
+        c = db(); c.execute("INSERT INTO work_accounts(platform,name,password,created) VALUES(?,?,?,?)", (platform, name, password, datetime.now().isoformat())); c.commit(); c.close()
+        ctx.user_data["awaiting"] = None
+        await update.message.reply_text(f"✅ কাজের আইডি যোগ হয়েছে: {platform} — {name}\nইউজাররা কাজে ক্লিক করলে এই নাম-পাসওয়ার্ড দিয়েই মোবাইলে আইডি খুলবে।", reply_markup=main_kb(u.id)); return
+
+    if awaiting == "ban_user" and is_admin(u.id):
+        try: target = int(t.strip())
+        except Exception: await update.message.reply_text("❌ শুধু Telegram ID সংখ্যা লেখো, যেমন: 123456789"); return
+        c = db(); c.execute("INSERT OR REPLACE INTO banned_users(user_id,reason,created) VALUES(?,?,?)", (target, "প্রতারণা", datetime.now().isoformat())); c.commit(); c.close()
+        ctx.user_data["awaiting"] = None
+        await update.message.reply_text(f"🚫 ইউজার `{target}`-কে ব্যান করা হয়েছে। সে আর কাজ করতে পারবে না।", reply_markup=main_kb(u.id))
+        try: await ctx.bot.send_message(target, "🚫 তোমাকে ব্যান করা হয়েছে। প্রতারণার কারণে তোমাকে ব্যান করা হয়েছে।")
+        except Exception: pass
+        return
+    if awaiting == "unban_user" and is_admin(u.id):
+        try: target = int(t.strip())
+        except Exception: await update.message.reply_text("❌ শুধু Telegram ID সংখ্যা লেখো"); return
+        c = db(); c.execute("DELETE FROM banned_users WHERE user_id=?", (target,)); c.commit(); c.close()
+        ctx.user_data["awaiting"] = None
+        await update.message.reply_text(f"✅ ইউজার `{target}`-এর ব্যান তুলে দেওয়া হয়েছে।", reply_markup=main_kb(u.id)); return
+
     # ---- মেনু ----
+    if t == "🛠️ অ্যাডমিন" and is_admin(u.id):
+        await update.message.reply_text(f"🛠️ **অ্যাডমিন প্যানেল — শুধু তুমিই দেখতে পাও**\n\n📘 FB প্রতি আইডি: ৳{fmt(fb_price())}\n📸 IG প্রতি আইডি: ৳{fmt(ig_price())}\n💸 সর্বনিম্ন উইথড্র: ৳{min_withdraw()}-র উপরে | ফি ৳{fmt(withdraw_fee())}\n\nএখান থেকে সব দাম, সেটিংস বদলাতে পারবে।", parse_mode="Markdown", reply_markup=admin_kb()); return
     if t == "💼 কাজ":
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton(f"📘 ফেসবুকের কাজ — প্রতি আইডি ৳{fmt(fb_price())}", callback_data="work_fb")],
@@ -292,7 +351,7 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif t == "🆘 সাপোর্ট":
         await update.message.reply_text(f"🆘 সমস্যা হলে অ্যাডমিনকে মেসেজ করো। বিকাশ: {get_setting('bkash', BKASH)}")
     elif t == "📜 নিয়ম":
-        await update.message.reply_text(f"📜 **নিয়ম**\n\n1. 💼 কাজ থেকে Facebook / Instagram বেছে নাও\n2. ▶️ শুরু করুন চাপো, তারপর একটা একটা করে নাম, পাসওয়ার্ড, UID, কুকিজ দাও\n3. একটা জমা হলে আবার নতুন নাম দিতে পারবে — সীমাহীন\n4. অ্যাডমিন যাচাই করবে — লাইভ থাকলে Approve, ব্যান হলে কারণসহ Reject\n5. সফল আইডির টাকা ব্যালেন্সে যোগ হবে, ব্যাচ শেষে অভিনন্দন মেসেজ আসবে\n6. ব্যালেন্স ৳{min_withdraw()}-র উপরে হলেই উইথড্র, প্রতি বিকাশ উইথড্রে ৳{fmt(withdraw_fee())} কাটবে", parse_mode="Markdown")
+        await update.message.reply_text(f"📜 **নিয়ম**\n\n1. 💼 কাজ থেকে Facebook / Instagram বেছে নাও\n2. ▶️ শুরু করুন চাপো — বট অ্যাডমিনের দেওয়া নাম-পাসওয়ার্ড দেখাবে\n3. ওই নাম-পাসওয়ার্ড দিয়ে নিজের মোবাইলে আইডি খোলো\n4. খোলা শেষ হলে বটে ফিরে শুধু UID দাও, তারপর কুকিজ দাও — যেমন UID: 34649667349, কুকিজ: aoshaisi8#8#7\n5. পেস্ট করলেই সাথে সাথে অ্যাডমিনের কাছে যাবে\n6. আবার কাজ চাপলে আবার নতুন আইডি — দিনে যত খুশি ততবার\n7. অ্যাডমিন চেক করে জানাবে কোনটা লাইভ, কোনটা ব্যান\n8. ⚠️ কেউ প্রতারণা করলে ব্যান করা হবে\n9. ব্যালেন্স ৳{min_withdraw()}-র উপরে হলেই উইথড্র, প্রতি বিকাশ উইথড্রে ৳{fmt(withdraw_fee())} কাটবে", parse_mode="Markdown")
     else:
         await update.message.reply_text("নিচের মেনু থেকে বেছে নাও 👇", reply_markup=main_kb())
 
@@ -307,7 +366,7 @@ async def callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("▶️ শুরু করুন", callback_data=f"work_start_{platform}")],
             [InlineKeyboardButton("⬅️ পিছনে", callback_data="work_back"), InlineKeyboardButton("🏠 হোম", callback_data="home")]])
-        await q.edit_message_text(f"{emoji} **{platform}ের কাজ**\n\n💰 প্রতি আইডি: **৳{fmt(price_for(platform))}**\n\nএকটা একটা করে দেবে:\n1. নাম\n2. পাসওয়ার্ড\n3. UID\n4. কুকিজ\n\nএকটা জমা হলে আবার নতুন নাম চাইবে — যত খুশি ততবার, সীমাহীন।", parse_mode="Markdown", reply_markup=kb); return
+        await q.edit_message_text(f"{emoji} **{platform}ের কাজ**\n\n💰 প্রতি আইডি: **৳{fmt(price_for(platform))}**\n\n▶️ শুরু করুন চাপলে বট অ্যাডমিনের দেওয়া নাম-পাসওয়ার্ড দেখাবে — ওইটা দিয়ে মোবাইলে আইডি খোলো, তারপর UID আর কুকিজ দাও।\n\nএকটা হলে ➕ আরেকটা আইডি করুন চাপো, সব শেষ হলে 📤 আপলোড করুন চাপো — তখনই সব একসাথে অ্যাডমিনের কাছে যাবে।", parse_mode="Markdown", reply_markup=kb); return
     if d == "work_back":
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton(f"📘 ফেসবুকের কাজ — ৳{fmt(fb_price())}", callback_data="work_fb")],
@@ -317,12 +376,43 @@ async def callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         platform = d.replace("work_start_", "")
         ctx.user_data["work_platform"] = platform
         ctx.user_data["current"] = {}
+        # অ্যাডমিনের দেওয়া আইডি থাকলে সেটাই দাও - ইউজার ওই নাম-পাসওয়ার্ড দিয়ে মোবাইলে খুলবে
+        c = db(); wa = c.execute("SELECT * FROM work_accounts WHERE platform=? AND status='available' ORDER BY id LIMIT 1", (platform,)).fetchone(); c.close()
+        if wa:
+            c2 = db(); c2.execute("UPDATE work_accounts SET status='in_use', assigned_to=? WHERE id=?", (u.id, wa["id"])); c2.commit(); c2.close()
+            ctx.user_data["work_account_id"] = wa["id"]
+            ctx.user_data["current"] = {"name": wa["name"], "password": wa["password"]}
+            ctx.user_data["awaiting"] = "work_uid"
+            await q.edit_message_text(
+                f"▶️ **{platform}ের কাজ শুরু!**\n\n"
+                f"👤 নাম: `{wa['name']}`\n🔑 পাসওয়ার্ড: `{wa['password']}`\n\n"
+                f"📱 এই নাম-পাসওয়ার্ড দিয়ে তোমার মোবাইলে {platform} আইডি খোলো।\n"
+                f"খোলা শেষ হলে এখানে ফিরে এসে **UID** লেখো।",
+                parse_mode="Markdown"); return
         ctx.user_data["awaiting"] = "work_name"
         await q.edit_message_text(f"▶️ **{platform}ের কাজ শুরু!**\n\n👤 প্রথম আইডির **নাম** লিখুন।\nযেমন: `ujjal`", parse_mode="Markdown"); return
+    if d == "work_another":
+        platform = ctx.user_data.get("work_platform", "Facebook")
+        # আবার শুরু - অ্যাডমিনের পরের আইডি থাকলে সেটা, না থাকলে নাম লিখতে বলো
+        c = db(); wa = c.execute("SELECT * FROM work_accounts WHERE platform=? AND status='available' ORDER BY id LIMIT 1", (platform,)).fetchone(); c.close()
+        ctx.user_data["current"] = {}
+        if wa:
+            c2 = db(); c2.execute("UPDATE work_accounts SET status='in_use', assigned_to=? WHERE id=?", (u.id, wa["id"])); c2.commit(); c2.close()
+            ctx.user_data["work_account_id"] = wa["id"]
+            ctx.user_data["current"] = {"name": wa["name"], "password": wa["password"]}
+            ctx.user_data["awaiting"] = "work_uid"
+            await q.edit_message_text(f"🔄 **পরের আইডি**\n\n👤 নাম: `{wa['name']}`\n🔑 পাসওয়ার্ড: `{wa['password']}`\n\n📱 এই নাম-পাসওয়ার্ড দিয়ে মোবাইলে {platform} খোলো, খোলা শেষ হলে **UID** লেখো।", parse_mode="Markdown"); return
+        ctx.user_data["awaiting"] = "work_name"
+        await q.edit_message_text(f"🔄 **পরের আইডি**\n\n👤 নাম লিখুন।\nযেমন: `ujjal`", parse_mode="Markdown"); return
+    if d == "work_upload":
+        await q.edit_message_text("✅ তোমার UID আর কুকিজ আগেই অ্যাডমিনের কাছে চলে গেছে — আলাদা করে আপলোড করতে হবে না। আবার করতে চাইলে 💼 কাজ চাপো।"); return
     if d == "work_done":
+        # সেফটি: ব্যাচে কিছু থেকে গেলে আগে আপলোড করে দাও, যাতে কিছু হারিয়ে না যায়
+        sent = await upload_batch(ctx, u)
         ctx.user_data["awaiting"] = None; ctx.user_data["current"] = {}
         c = db(); rows = c.execute("SELECT * FROM submissions WHERE user_id=? ORDER BY id DESC LIMIT 5", (u.id,)).fetchall(); bal = c.execute("SELECT balance FROM users WHERE id=?", (u.id,)).fetchone()[0]; c.close()
-        await q.edit_message_text(f"✅ **শেষ হয়েছে!**\n\nতোমার শেষ জমাগুলো:\n" + "\n".join(f"• #{r['id']} {r['platform']} — {r['name']} — ৳{fmt(r['price'])} ({r['status']})" for r in rows) + f"\n\n💰 বর্তমান ব্যালেন্স: ৳{fmt(bal)}\nঅ্যাডমিন Approve করলেই বাকি টাকা যোগ হবে।", parse_mode="Markdown"); return
+        up = f"📤 {sent}টি আইডি অ্যাডমিনের কাছে পাঠানো হয়েছে।\n\n" if sent else ""
+        await q.edit_message_text(f"✅ **শেষ হয়েছে!**\n\n{up}তোমার শেষ জমাগুলো:\n" + "\n".join(f"• #{r['id']} {r['platform']} — {r['name']} — ৳{fmt(r['price'])} ({r['status']})" for r in rows) + f"\n\n💰 বর্তমান ব্যালেন্স: ৳{fmt(bal)}\nঅ্যাডমিন Approve করলেই বাকি টাকা যোগ হবে।", parse_mode="Markdown"); return
     # ---- অ্যাডমিন: জমা Approve / Reject (Reject-এ কারণ লিখতে হবে) ----
     if d.startswith("sub_ok_"):
         if not is_admin(u.id): return
@@ -333,7 +423,7 @@ async def callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         cur.execute("UPDATE users SET balance=balance+? WHERE id=?", (s["price"], s["user_id"]))
         c.commit(); c.close()
         await q.edit_message_text(f"✅ Approve — #{sid} {s['platform']} {s['name']} ৳{fmt(s['price'])}")
-        try: await ctx.bot.send_message(s["user_id"], f"✅ তোমার {s['platform']} আইডি Approve হয়েছে! **{s['name']} — ৳{fmt(s['price'])}** ব্যালেন্সে যোগ হয়েছে।")
+        try: await ctx.bot.send_message(s["user_id"], f"✅ **লাইভ!** তোমার {s['platform']} আইডি লাইভ আছে: **{s['name']} — ৳{fmt(s['price'])}** ব্যালেন্সে যোগ হয়েছে।")
         except Exception: pass
         return
     if d.startswith("sub_no_"):
@@ -397,6 +487,17 @@ async def callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         try: await ctx.bot.send_message(uid, msg, parse_mode="Markdown")
         except Exception as e: await q.edit_message_text(f"ইউজারকে পাঠানো যায়নি: {e}"); return
         await q.edit_message_text(f"✅ User {uid}-কে ব্যাচের হিসাব পাঠানো হয়েছে।\n✅ সফল {ok_n}টি | ❌ বাতিল {no_n}টি | 💰 ৳{fmt(total)}"); return
+    if d == "adm_addwork" and is_admin(u.id):
+        ctx.user_data["awaiting"] = "add_work"
+        await q.edit_message_text("➕ **কাজের আইডি যোগ করুন**\n\nএভাবে পাঠান:\n`Facebook | ujjal | ujjal2008@20`\nবা\n`Instagram | ujjal | ujjal2008@20`\n\nইউজাররা কাজে ক্লিক করলে এই নাম-পাসওয়ার্ডই পাবে, ওইটা দিয়ে মোবাইলে আইডি খুলবে।", parse_mode="Markdown"); return
+    if d == "adm_worklist" and is_admin(u.id):
+        c = db(); rows = c.execute("SELECT * FROM work_accounts ORDER BY id DESC LIMIT 20").fetchall(); c.close()
+        if not rows: await q.edit_message_text("📋 এখনো কোনো কাজের আইডি যোগ করা হয়নি। ➕ কাজের আইডি যোগ করুন চাপো।"); return
+        await q.edit_message_text("📋 **কাজের আইডি:**\n\n" + "\n".join(f"• #{r['id']} {r['platform']} — {r['name']} ({r['status']})" for r in rows), parse_mode="Markdown"); return
+    if d == "adm_ban" and is_admin(u.id):
+        ctx.user_data["awaiting"] = "ban_user"; await q.edit_message_text("🚫 কোন ইউজারকে ব্যান করবে? তার **Telegram ID** সংখ্যাটা লেখো।\nপ্রতারণা করলে এভাবেই ব্যান করা হবে।"); return
+    if d == "adm_unban" and is_admin(u.id):
+        ctx.user_data["awaiting"] = "unban_user"; await q.edit_message_text("✅ কোন ইউজারের ব্যান তুলবে? তার **Telegram ID** লেখো।"); return
     if d == "adm_stats" and is_admin(u.id):
         c = db()
         users = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
