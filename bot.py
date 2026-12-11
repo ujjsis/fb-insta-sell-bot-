@@ -131,6 +131,7 @@ def admin_kb():
         [InlineKeyboardButton("➕ কাজের আইডি যোগ করুন", callback_data="adm_addwork"), InlineKeyboardButton("📋 কাজের আইডি দেখুন", callback_data="adm_worklist")],
         [InlineKeyboardButton("🎉 ব্যাচ শেষ জানাও", callback_data="adm_batch"), InlineKeyboardButton("📄 Sheet CSV পান", callback_data="adm_csv")],
         [InlineKeyboardButton("📊 পরিসংখ্যান", callback_data="adm_stats"), InlineKeyboardButton("👥 ইউজার লিস্ট", callback_data="adm_users")],
+        [InlineKeyboardButton("💬 ইউজারকে মেসেজ পাঠান", callback_data="adm_msguser"), InlineKeyboardButton("📊 কে কত আইডি খুললো", callback_data="adm_leader")],
         [InlineKeyboardButton("🚫 ইউজার ব্যান করুন", callback_data="adm_ban"), InlineKeyboardButton("✅ ব্যান তুলুন", callback_data="adm_unban")],
         [InlineKeyboardButton("📣 ব্রডকাস্ট", callback_data="adm_broadcast")],
         [InlineKeyboardButton("🏠 হোম", callback_data="home")],
@@ -215,10 +216,16 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data["awaiting"] = "work_uid"
         await update.message.reply_text("🔑 পাসওয়ার্ড নেওয়া হয়েছে।\n\n🆔 এবার **UID** লিখুন।"); return
     if awaiting == "work_uid":
+        # UID শুধু সংখ্যা হতে হবে, যেমন 34649667349 - ভুল হলে বট বলবে
+        if not re.fullmatch(r"[0-9]{5,20}", t):
+            await update.message.reply_text("❌ **ভুল UID!**\n\nUID শুধু সংখ্যা হয়, যেমন: `34649667349`\nঅক্ষর বা ছোট সংখ্যা দিলে হবে না। আবার ঠিক UID লেখো।", parse_mode="Markdown"); return
         ctx.user_data["current"]["uid"] = t
         ctx.user_data["awaiting"] = "work_cookies"
         await update.message.reply_text("🆔 UID নেওয়া হয়েছে।\n\n🍪 এবার **কুকিজ** কপি করে পেস্ট করুন।\nফেসবুক হলে `c_user` আর `xs` সহ পুরো কুকিজ, ইনস্টাগ্রাম হলে `sessionid` সহ পুরো কুকিজ।"); return
     if awaiting == "work_cookies":
+        # কুকিজ ভুল হলে বট বলবে - খুব ছোট হলে, বা = না থাকলে
+        if len(t) < 8 or "=" not in t:
+            await update.message.reply_text("❌ **ভুল কুকিজ!**\n\nকুকিজ এভাবে হয়, যেমন: `aoshaisi8#8#7` বা `c_user=34649667349; xs=...`\nশুধু ২-৩টা অক্ষর দিলে হবে না। আবার ঠিক কুকিজ কপি করে পেস্ট করো।", parse_mode="Markdown"); return
         ctx.user_data["current"]["cookies"] = t
         platform = ctx.user_data.get("work_platform", "Facebook")
         saved_name = ctx.user_data.get("current", {}).get("name", "")
@@ -322,6 +329,35 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         c = db(); c.execute("DELETE FROM banned_users WHERE user_id=?", (target,)); c.commit(); c.close()
         ctx.user_data["awaiting"] = None
         await update.message.reply_text(f"✅ ইউজার `{target}`-এর ব্যান তুলে দেওয়া হয়েছে।", reply_markup=main_kb(u.id)); return
+
+    if awaiting == "msg_id" and is_admin(u.id):
+        target = t.strip().lstrip("@")
+        c = db()
+        row = None
+        try:
+            tid = int(target)
+            row = c.execute("SELECT * FROM users WHERE id=?", (tid,)).fetchone()
+            if row: target_id = tid
+            else: target_id = tid
+        except Exception:
+            row = c.execute("SELECT * FROM users WHERE username=?", (target,)).fetchone()
+            c.close()
+            if not row:
+                await update.message.reply_text("❌ এই ইউজারনেম / ID পাওয়া যায়নি। সে আগে বটে /start না দিলে মেসেজ যাবে না। আবার ঠিক ID বা ইউজারনেম লেখো।"); return
+            target_id = row["id"]
+        c.close()
+        ctx.user_data["msg_target"] = target_id
+        ctx.user_data["awaiting"] = "msg_text"
+        await update.message.reply_text(f"💬 User `{target_id}`-কে কী মেসেজ পাঠাবে, লেখো:"); return
+    if awaiting == "msg_text" and is_admin(u.id):
+        target_id = ctx.user_data.get("msg_target")
+        ctx.user_data["awaiting"] = None
+        try:
+            await ctx.bot.send_message(target_id, f"💬 **অ্যাডমিনের মেসেজ**\n\n{t}", parse_mode="Markdown")
+            await update.message.reply_text(f"✅ মেসেজ পাঠানো হয়েছে User `{target_id}`-কে।", reply_markup=main_kb(u.id))
+        except Exception as e:
+            await update.message.reply_text(f"❌ পাঠানো যায়নি: {e}\nসে হয়তো বট Block করেছে, বা /start দেয়নি।", reply_markup=main_kb(u.id))
+        return
 
     # ---- মেনু ----
     if t == "🛠️ অ্যাডমিন" and is_admin(u.id):
@@ -498,6 +534,18 @@ async def callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data["awaiting"] = "ban_user"; await q.edit_message_text("🚫 কোন ইউজারকে ব্যান করবে? তার **Telegram ID** সংখ্যাটা লেখো।\nপ্রতারণা করলে এভাবেই ব্যান করা হবে।"); return
     if d == "adm_unban" and is_admin(u.id):
         ctx.user_data["awaiting"] = "unban_user"; await q.edit_message_text("✅ কোন ইউজারের ব্যান তুলবে? তার **Telegram ID** লেখো।"); return
+    if d == "adm_msguser" and is_admin(u.id):
+        ctx.user_data["awaiting"] = "msg_id"
+        await q.edit_message_text("💬 **ইউজারকে মেসেজ পাঠান**\n\nকোন ইউজারকে পাঠাবে? তার **Telegram ID** বা **ইউজারনেম** লেখো।\nযেমন: `8587704793` বা `ujjal123`\n\nকেউ ভুল কাজ করলে এখান থেকে তাকে সরাসরি মেসেজ দিতে পারবে।"); return
+    if d == "adm_leader" and is_admin(u.id):
+        c = db()
+        rows = c.execute("SELECT u.id, u.name, u.username, COUNT(s.id) as total, SUM(CASE WHEN s.status='approved' THEN 1 ELSE 0 END) as ok_n, SUM(CASE WHEN s.status='rejected' THEN 1 ELSE 0 END) as no_n FROM users u LEFT JOIN submissions s ON s.user_id=u.id GROUP BY u.id ORDER BY total DESC LIMIT 20").fetchall()
+        c.close()
+        if not rows: await q.edit_message_text("📊 এখনো কেউ আইডি খোলেনি।"); return
+        lines = []
+        for r in rows:
+            lines.append(f"• {r['name']} (@{r['username'] or '-'}) ID `{r['id']}` — মোট {r['total']}টি | ✅ লাইভ {r['ok_n'] or 0}টি | ❌ ব্যান {r['no_n'] or 0}টি")
+        await q.edit_message_text("📊 **কে কত আইডি খুলছে:**\n\n" + "\n".join(lines) + "\n\n📄 সব আইডির UID-কুকিজ Google Sheet / CSV-তে আছে — /admin থেকে 📄 Sheet CSV পান চাপলে পাবে।", parse_mode="Markdown"); return
     if d == "adm_stats" and is_admin(u.id):
         c = db()
         users = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
